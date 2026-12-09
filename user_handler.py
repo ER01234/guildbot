@@ -12,6 +12,7 @@ from vkbottle.bot import Message
 from vkbottle import API, VKAPIError
 from chat_cleaner_handler import cleanup_answer
 from base_command_handler import BaseCommandHandler
+from effect_handler_utils import resolve_peer_id
 from items_storage import ItemsStorage
 from user_repository import UserRepository, UserDocument
 
@@ -31,17 +32,18 @@ def get_required_tax(level: int):
 TAX_GRACE_PERIOD_SECONDS = 7 * 24 * 60 * 60
 PROFILE_REMINDER_DAYS = 5  # напоминаем показать профиль, если не обновлял дольше
 
-# Автоуведомление о должниках после недельного сброса:
-# беседа берётся из переменной окружения, иначе — из последней беседы,
-# в которой бот видел сообщения (запоминается в state-файле).
-TAX_NOTIFY_PEER_ID_ENV = "TAX_NOTIFY_PEER_ID"
-TAX_NOTIFY_PEER_ID_STATE_KEY = "tax_notify_peer_id"
+# Автоуведомление о должниках после недельного сброса: беседа ищется по названию
+# (регистр и пробелы не важны), как в effect_handler_utils.resolve_peer_id.
+TAX_NOTIFY_CHAT_TITLE = "TheEmpty"
+TAX_NOTIFY_PEER_ID_ENV = "TAX_NOTIFY_PEER_ID"  # ручной override, если название другое
+TAX_NOTIFY_PEER_ID_STATE_KEY = "tax_notify_peer_id"  # кэш найденного peer_id
 CHAT_PEER_ID_MIN = 2_000_000_000  # peer_id беседы всегда больше этого порога
 
 
 class UserHandler(BaseCommandHandler):
     def __init__(self, api: Optional[API] = None):
         self.api = api
+        self._notify_peer_id: Optional[int] = None
         self.users_repository = UserRepository(db_path="data/users_db.json")
         self.state_file = "data/bot_state.json"
         self.processed_messages_file = "data/processed_tax_messages.json"
@@ -310,26 +312,81 @@ class UserHandler(BaseCommandHandler):
         state["last_reset_timestamp"] = timestamp
         self._save_state(state)
 
-    def _resolve_notify_peer_id(self) -> Optional[int]:
-        """Беседа для автоуведомления: env TAX_NOTIFY_PEER_ID, иначе последняя беседа бота."""
+    async def _resolve_notify_peer_id(self) -> Optional[int]:
+        """peer_id беседы для автоуведомления: env → поиск по названию → кэш в state."""
+        if self._notify_peer_id:
+            return self._notify_peer_id
+
         env_value = (os.getenv(TAX_NOTIFY_PEER_ID_ENV) or "").strip()
         if env_value:
             try:
-                return int(env_value)
+                self._notify_peer_id = int(env_value)
+                logger.info("Автоуведомления о налоге: peer_id=%s из %s", self._notify_peer_id, TAX_NOTIFY_PEER_ID_ENV)
+                return self._notify_peer_id
             except ValueError:
                 logger.warning(
-                    "%s=%r — не число, беру беседу из state-файла",
-                    TAX_NOTIFY_PEER_ID_ENV, env_value,
+                    "%s=%r — не число, ищу беседу по названию %r",
+                    TAX_NOTIFY_PEER_ID_ENV, env_value, TAX_NOTIFY_CHAT_TITLE,
                 )
+
+        resolved = await self._resolve_notify_peer_by_title()
+        if resolved:
+            self._notify_peer_id = resolved
+            self._remember_chat_peer_id(resolved)  # кэш на случай недоступности getConversations
+            return resolved
 
         stored = self._load_state().get(TAX_NOTIFY_PEER_ID_STATE_KEY)
         try:
-            return int(stored) if stored is not None else None
+            peer_id = int(stored) if stored is not None else None
         except (TypeError, ValueError):
+            peer_id = None
+
+        if peer_id:
+            logger.warning(
+                "Беседа %r не найдена по названию — отправлю в сохранённый peer_id=%s",
+                TAX_NOTIFY_CHAT_TITLE, peer_id,
+            )
+        return peer_id
+
+    async def _resolve_notify_peer_by_title(self) -> Optional[int]:
+        """Ищет беседу по названию TAX_NOTIFY_CHAT_TITLE среди диалогов бота."""
+        if self.api is None:
+            return None
+        try:
+            peer_id = await resolve_peer_id(self.api, TAX_NOTIFY_CHAT_TITLE)
+        except Exception as e:
+            logger.error("Не удалось получить список бесед для поиска %r: %s", TAX_NOTIFY_CHAT_TITLE, e)
             return None
 
+        if peer_id:
+            logger.info(
+                "Автоуведомления о налоге пойдут в беседу %r (peer_id=%s)",
+                TAX_NOTIFY_CHAT_TITLE, peer_id,
+            )
+            return peer_id
+
+        logger.warning("Беседа %r не найдена среди диалогов бота", TAX_NOTIFY_CHAT_TITLE)
+        await self._log_chat_titles()
+        return None
+
+    async def _log_chat_titles(self):
+        """Пишет в лог названия всех бесед бота — чтобы понять, что искать."""
+        try:
+            await asyncio.sleep(1)
+            conversations = await self.api.messages.get_conversations(count=200)
+        except Exception as e:
+            logger.warning("Не удалось получить список бесед: %s", e)
+            return
+
+        titles = []
+        for item in conversations.items:
+            chat_settings = item.conversation.chat_settings
+            if chat_settings and chat_settings.title:
+                titles.append(f"{item.conversation.peer.id}: {chat_settings.title}")
+        logger.info("Беседы бота: %s", "; ".join(titles) if titles else "нет")
+
     def _remember_chat_peer_id(self, peer_id: Optional[int]):
-        """Запоминает беседу, где бот видит сообщения, — туда пойдёт автоуведомление."""
+        """Запоминает peer_id беседы в state-файле — запасной вариант, если поиск не сработает."""
         if not isinstance(peer_id, int) or peer_id < CHAT_PEER_ID_MIN:
             return  # личные диалоги не учитываем
 
@@ -349,11 +406,11 @@ class UserHandler(BaseCommandHandler):
             logger.warning("Tax notification skipped: api не передан в UserHandler")
             return False
 
-        peer_id = self._resolve_notify_peer_id()
+        peer_id = await self._resolve_notify_peer_id()
         if not peer_id:
             logger.warning(
-                "Tax notification skipped: беседа неизвестна, задайте %s",
-                TAX_NOTIFY_PEER_ID_ENV,
+                "Tax notification skipped: беседа %r не найдена, задайте %s",
+                TAX_NOTIFY_CHAT_TITLE, TAX_NOTIFY_PEER_ID_ENV,
             )
             return False
 
@@ -426,7 +483,6 @@ class UserHandler(BaseCommandHandler):
                 await asyncio.sleep(600)
 
     async def handle(self, message: Message) -> Optional[str]:
-        self._remember_chat_peer_id(getattr(message, "peer_id", None))
         text = (message.text or "").strip()
         text_lower = text.lower()
 
