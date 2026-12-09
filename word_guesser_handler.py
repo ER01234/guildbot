@@ -143,7 +143,7 @@ class WordGuesserHandler(BaseCommandHandler):
             word = res["possible_words"][0]
             food_report = self.build_food_report(word)
             if food_report:
-                return f"Ответ: {word}\n{food_report}"
-            return f"Ответ: {word}"
+                return f"{word}\n{food_report}"
+            return f"{word}"
         else:
             return "Варианты:\n" + "\n".join(res["possible_words"])

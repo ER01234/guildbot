@@ -3,7 +3,7 @@ import logging
 import os
 import random
 import time
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
 from vkbottle.api import API
 from vkbottle.bot import Bot, Message
 from dev_aiohttp_client import DevAiohttpClient
@@ -44,7 +44,7 @@ def main():
     api = API(token=TokenStorage.JibrillToken(), http_client=DevAiohttpClient())
     bind_api(api)
     bot = Bot(api=api)
-    user_handler = UserHandler()
+    user_handler = UserHandler(api=api)
     word_guesser_handler = WordGuesserHandler(user_handler=user_handler)
     mystery_handler = MysteryHandler()
     app_handler = WellDungeonAppHandler()
@@ -161,7 +161,7 @@ def main():
                 "/ем- <предмет> — удалить из \"ем\"\n"
                 "/жру+ <предмет> — добавить в \"жру\"\n"
                 "/жру- <предмет> — удалить из \"жру\"\n"
-                "/кому — кто ест или жрет\n"
+                "/кому — кто ест или жрет (можно несколько через запятую)\n"
                 "/баф <буквы> — бафы (у, а, з, ч, э, д, о, г, м)\n"
                 "/неудачи|боли|добычи - проклятия\n"
                 "/очищение|воскрешение|свет|огонь - благословения)\n"
@@ -221,7 +221,10 @@ def main():
                 await cleanup_answer(message,"Должно быть о или з")
                 return
 
-            res = (amount / divisor).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            # Округляем ВВЕРХ: игра удерживает комиссию с округлением вниз,
+            # поэтому при обычном округлении до целого не хватает 1 монеты
+            # (24444 -> придёт 21999 вместо 22000).
+            res = (amount / divisor).quantize(Decimal("1"), rounding=ROUND_CEILING)
             await cleanup_answer(message,f"{res}")
             return
 

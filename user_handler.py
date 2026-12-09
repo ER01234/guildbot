@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import re
 import asyncio
 import logging
@@ -8,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional, Dict, List
 from vkbottle.bot import Message
-from vkbottle import VKAPIError
+from vkbottle import API, VKAPIError
 from chat_cleaner_handler import cleanup_answer
 from base_command_handler import BaseCommandHandler
 from items_storage import ItemsStorage
@@ -30,9 +31,17 @@ def get_required_tax(level: int):
 TAX_GRACE_PERIOD_SECONDS = 7 * 24 * 60 * 60
 PROFILE_REMINDER_DAYS = 5  # напоминаем показать профиль, если не обновлял дольше
 
+# Автоуведомление о должниках после недельного сброса:
+# беседа берётся из переменной окружения, иначе — из последней беседы,
+# в которой бот видел сообщения (запоминается в state-файле).
+TAX_NOTIFY_PEER_ID_ENV = "TAX_NOTIFY_PEER_ID"
+TAX_NOTIFY_PEER_ID_STATE_KEY = "tax_notify_peer_id"
+CHAT_PEER_ID_MIN = 2_000_000_000  # peer_id беседы всегда больше этого порога
+
 
 class UserHandler(BaseCommandHandler):
-    def __init__(self):
+    def __init__(self, api: Optional[API] = None):
+        self.api = api
         self.users_repository = UserRepository(db_path="data/users_db.json")
         self.state_file = "data/bot_state.json"
         self.processed_messages_file = "data/processed_tax_messages.json"
@@ -167,7 +176,8 @@ class UserHandler(BaseCommandHandler):
             return user, None
         return None, f"Пользователь @id{target_id} не зарегистрирован. Используйте /регистрация"
 
-    def _build_debtors_report(self, *, previous_week: bool = False) -> str:
+    def _collect_tax_report_entries(self, *, previous_week: bool = False) -> tuple[List[str], List[str]]:
+        """Собирает отчёт по налогам: (строки должников, строки «покажи профиль»)."""
         now = time.time()
         debtors: List[str] = []
         stale_profiles: List[str] = []
@@ -219,6 +229,16 @@ class UserHandler(BaseCommandHandler):
                 elif profile_stale:
                     stale_profiles.append(f"{mention} Покажи профиль")
 
+        return debtors, stale_profiles
+
+    @staticmethod
+    def _format_tax_report(
+        debtors: List[str],
+        stale_profiles: List[str],
+        *,
+        previous_week: bool = False,
+    ) -> str:
+        """Единый формат отчёта — тот же, что уходит по /кто не сдал и /должники."""
         sections = []
         if debtors:
             title = "Долги за прошлую неделю" if previous_week else "Не сдали налог"
@@ -228,6 +248,10 @@ class UserHandler(BaseCommandHandler):
         if not sections:
             return "Все сдали налог"
         return "\n\n".join(sections)
+
+    def _build_debtors_report(self, *, previous_week: bool = False) -> str:
+        debtors, stale_profiles = self._collect_tax_report_entries(previous_week=previous_week)
+        return self._format_tax_report(debtors, stale_profiles, previous_week=previous_week)
 
     def _load_processed_messages(self) -> List[str]:
         if not os.path.exists(self.processed_messages_file):
@@ -258,64 +282,142 @@ class UserHandler(BaseCommandHandler):
         except Exception as e:
             logger.error(f"Error saving users to repository: {e}")
 
-    def get_last_reset_time(self) -> float:
+    def _load_state(self) -> dict:
         if not os.path.exists(self.state_file):
-            return 0.0
+            return {}
         try:
             with open(self.state_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                return data.get("last_reset_timestamp", 0.0)
         except (json.JSONDecodeError, IOError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_state(self, state: dict):
+        try:
+            with open(self.state_file, 'w', encoding='utf-8') as f:
+                json.dump(state, f)
+        except IOError as e:
+            logger.error(f"Error saving state: {e}")
+
+    def get_last_reset_time(self) -> float:
+        try:
+            return float(self._load_state().get("last_reset_timestamp", 0.0))
+        except (TypeError, ValueError):
             return 0.0
 
     def set_last_reset_time(self, timestamp: float):
+        state = self._load_state()
+        state["last_reset_timestamp"] = timestamp
+        self._save_state(state)
+
+    def _resolve_notify_peer_id(self) -> Optional[int]:
+        """Беседа для автоуведомления: env TAX_NOTIFY_PEER_ID, иначе последняя беседа бота."""
+        env_value = (os.getenv(TAX_NOTIFY_PEER_ID_ENV) or "").strip()
+        if env_value:
+            try:
+                return int(env_value)
+            except ValueError:
+                logger.warning(
+                    "%s=%r — не число, беру беседу из state-файла",
+                    TAX_NOTIFY_PEER_ID_ENV, env_value,
+                )
+
+        stored = self._load_state().get(TAX_NOTIFY_PEER_ID_STATE_KEY)
         try:
-            with open(self.state_file, 'w', encoding='utf-8') as f:
-                json.dump({"last_reset_timestamp": timestamp}, f)
-        except IOError as e:
-            print(f"Error saving state: {e}")
+            return int(stored) if stored is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _remember_chat_peer_id(self, peer_id: Optional[int]):
+        """Запоминает беседу, где бот видит сообщения, — туда пойдёт автоуведомление."""
+        if not isinstance(peer_id, int) or peer_id < CHAT_PEER_ID_MIN:
+            return  # личные диалоги не учитываем
+
+        state = self._load_state()
+        if state.get(TAX_NOTIFY_PEER_ID_STATE_KEY) == peer_id:
+            return
+        state[TAX_NOTIFY_PEER_ID_STATE_KEY] = peer_id
+        self._save_state(state)
+
+    async def send_tax_notification(self, text: str) -> bool:
+        """Публикует отчёт по должникам в беседу — сообщение остаётся в чате."""
+        if not text or not text.strip():
+            logger.warning("Tax notification skipped: пустой текст отчёта")
+            return False
+
+        if self.api is None:
+            logger.warning("Tax notification skipped: api не передан в UserHandler")
+            return False
+
+        peer_id = self._resolve_notify_peer_id()
+        if not peer_id:
+            logger.warning(
+                "Tax notification skipped: беседа неизвестна, задайте %s",
+                TAX_NOTIFY_PEER_ID_ENV,
+            )
+            return False
+
+        try:
+            await self.api.messages.send(
+                peer_id=peer_id,
+                message=text,
+                random_id=random.randint(1, 2_000_000_000),
+            )
+        except VKAPIError as e:
+            logger.error("Failed to send tax notification to peer %s: %s", peer_id, e)
+            return False
+        except Exception as e:
+            logger.exception("Unexpected error sending tax notification: %s", e)
+            return False
+
+        logger.info("Tax notification sent to peer %s", peer_id)
+        return True
+
+    @staticmethod
+    def _current_week_reset(now: datetime) -> datetime:
+        """Начало учётной недели (понедельник 00:00 UTC)."""
+        today = now.date()
+        monday = today - timedelta(days=today.weekday())
+        return datetime(monday.year, monday.month, monday.day, 0, 0, 0, tzinfo=timezone.utc)
+
+    def _apply_weekly_tax_reset(self):
+        """Списывает налог за прошедшую неделю со всех, кроме освобождённых и новичков."""
+        for user_data in self.users.values():
+            if user_data.tax_free:
+                continue
+            if self._is_tax_grace_period(user_data):
+                continue
+
+            req_gold, req_trophies = get_required_tax(user_data.user_lvl)
+            user_data.user_tax_trophies = user_data.user_tax_trophies - req_trophies
+            if user_data.buffer_tax_free:
+                continue
+
+            user_data.user_tax_gold = user_data.user_tax_gold - req_gold
+        self._save_data()
 
     async def start_tax_scheduler(self):
         while True:
             try:
                 now = datetime.now(timezone.utc)
-                today = now.date()
-                monday = today - timedelta(days=today.weekday())
-                reset_time = datetime(monday.year, monday.month, monday.day, 0, 0, 0, tzinfo=timezone.utc)
-                if now < reset_time:
-                     monday = monday - timedelta(days=7)
-                     reset_time = datetime(monday.year, monday.month, monday.day, 0, 0, 0, tzinfo=timezone.utc)
+                reset_time = self._current_week_reset(now)
                 last_reset = self.get_last_reset_time()
+
                 if last_reset < reset_time.timestamp():
-                    print(f"Performing weekly tax deduction. Last: {last_reset}, Target: {reset_time.timestamp()}")
-                    for user_data in self.users.values():
-                        if user_data.tax_free:
-                            continue
-                        if self._is_tax_grace_period(user_data):
-                            continue
-
-                        lvl = user_data.user_lvl
-                        req_gold, req_trophies = get_required_tax(lvl)
-                        user_data.user_tax_trophies = user_data.user_tax_trophies - req_trophies
-                        if user_data.buffer_tax_free:
-                            continue
-
-                        user_data.user_tax_gold = user_data.user_tax_gold - req_gold
-                    self._save_data()
+                    logger.info(
+                        "Performing weekly tax deduction. Last: %s, Target: %s",
+                        last_reset, reset_time.timestamp(),
+                    )
+                    # Отчёт строим ДО списания: в нём те, кто не закрыл прошедшую неделю
+                    # (после сброса долг за новую неделю был бы у всех).
+                    report = self._build_debtors_report(previous_week=False)
+                    self._apply_weekly_tax_reset()
                     self.set_last_reset_time(now.timestamp())
+                    await self.send_tax_notification(report)
 
-                now = datetime.now(timezone.utc)
-                today = now.date()
-                monday = today - timedelta(days=today.weekday())
-                this_week_reset = datetime(monday.year, monday.month, monday.day, 0, 0, 0, tzinfo=timezone.utc)
-                if now >= this_week_reset:
-                    next_reset = this_week_reset + timedelta(days=7)
-                else:
-                    next_reset = this_week_reset
-                diff = (next_reset - now).total_seconds()
-                wait_seconds = max(60.0, diff)
-                sleep_time = wait_seconds + 5
-
+                next_reset = self._current_week_reset(datetime.now(timezone.utc)) + timedelta(days=7)
+                diff = (next_reset - datetime.now(timezone.utc)).total_seconds()
+                sleep_time = max(60.0, diff) + 5
                 logger.info(f"Tax scheduler sleeping for {sleep_time:.2f} seconds")
                 await asyncio.sleep(sleep_time)
 
@@ -324,6 +426,7 @@ class UserHandler(BaseCommandHandler):
                 await asyncio.sleep(600)
 
     async def handle(self, message: Message) -> Optional[str]:
+        self._remember_chat_peer_id(getattr(message, "peer_id", None))
         text = (message.text or "").strip()
         text_lower = text.lower()
 
@@ -855,43 +958,58 @@ class UserHandler(BaseCommandHandler):
 
     def handle_who_to(self, message: Message) -> str:
         parts = message.text.split(maxsplit=1)
-        if len(parts) < 2:
+        if len(parts) < 2 or not parts[1].strip():
             return "Укажите название книги или предмета"
 
-        query = parts[1]
-        item_name = self.items_storage.get_item_name(query)
+        queries = [q.strip() for q in parts[1].split(',')]
+        queries = [q for q in queries if q]
+        if not queries:
+            return "Укажите название книги или предмета"
 
-        if not item_name:
-            return f"Предмет '{query}' не найден"
+        not_found: List[str] = []
+        item_names: List[str] = []
+        for query in queries:
+            item_name = self.items_storage.get_item_name(query)
+            if not item_name:
+                not_found.append(query)
+            elif item_name not in item_names:
+                item_names.append(item_name)
 
-        eaters = []
-        devourers = []
+        if not item_names:
+            if len(not_found) == 1:
+                return f"Предмет '{not_found[0]}' не найден"
+            return f"Не найдено: {', '.join(not_found)}"
 
-        for user_data in self.users.values():
-            user_id = user_data.user_id
-            full_name = self._build_user_name(user_data)
+        blocks: List[str] = []
+        for item_name in item_names:
+            eaters: List[str] = []
+            devourers: List[str] = []
 
-            user_tag = f"@id{user_id} ({full_name})"
+            for user_data in self.users.values():
+                user_tag = f"@id{user_data.user_id} ({self._build_user_name(user_data)})"
 
-            if item_name in user_data.eat_books:
-                eaters.append(user_tag)
+                if item_name in user_data.eat_books:
+                    eaters.append(user_tag)
 
-            if item_name in user_data.devour_books:
-                devourers.append(user_tag)
+                if item_name in user_data.devour_books:
+                    devourers.append(user_tag)
 
-        response = []
-        if eaters:
-            response.append("Едят:")
-            response.append("\n".join(eaters))
+            block = [item_name]
+            if eaters:
+                block.append("Едят:")
+                block.append("\n".join(eaters))
+            if devourers:
+                block.append("Жрут:")
+                block.append("\n".join(devourers))
+            if not eaters and not devourers:
+                block.append("Никто не ест и не жрет")
 
-        if devourers:
-            response.append("Жрут:")
-            response.append("\n".join(devourers))
+            blocks.append("\n".join(block))
 
-        if not response:
-            return f"\n{item_name} никто не ест и не жрет"
-
-        return f"\n{item_name}\n".join(response)
+        result = "\n\n".join(blocks)
+        if not_found:
+            result += f"\n\nНе найдено: {', '.join(not_found)}"
+        return result
 
     def handle_my_tax(self, message: Message) -> str:
         user_id_str = str(message.from_id)
