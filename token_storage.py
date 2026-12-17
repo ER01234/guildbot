@@ -4,7 +4,7 @@ from local_secrets import get_secret
 
 
 def _pairs(name: str) -> List[Tuple[str, str]]:
-    """Пары (wd_token, буквы-фильтр) из секретов."""
+    """Пары (wd_token, фильтр) из секретов."""
     raw = get_secret(name, []) or []
     pairs: List[Tuple[str, str]] = []
     for item in raw:
@@ -19,8 +19,11 @@ class TokenStorage:
 
     В коде значения НЕ хранятся: берутся из переменных окружения или из
     data/secrets.json (файл в .gitignore — в репозиторий не попадает).
-    Второй элемент кортежа — строка-фильтр, какие эффекты доступны персонажу
-    (для минимизации лишних API-вызовов).
+    Второй элемент кортежа — фильтр токена. Для баферов он в формате
+    ``[L]р``: ``L`` — токен лимитирован (проверяются голоса; при >5 доступен
+    любой баф, иначе только расовые), ``р`` — одна или две буквы рас
+    (ч, э, о, г, м, д, н). Без ``L`` токен обычный: голоса не проверяются,
+    доступны запрошенные бафы.
     """
 
     @staticmethod
@@ -30,7 +33,12 @@ class TokenStorage:
 
     @staticmethod
     def BuffersTokens() -> List[Tuple[str, str]]:
-        """Токены для бафов (BlessOfAttack, BlessOfDefense, BlessOfLuck, расовые)."""
+        """Токены для бафов (BlessOfAttack, BlessOfDefense, BlessOfLuck, расовые).
+
+        Фильтр: [L]р, где L — лимитированный токен (голоса проверяются,
+        при >5 доступен любой баф, иначе только расовые), р — одна или две
+        буквы рас. Обычный токен без L голоса не проверяет.
+        """
         return _pairs("WD_BUFFERS_TOKENS")
 
     @staticmethod

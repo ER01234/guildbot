@@ -1,9 +1,10 @@
 import asyncio
 import logging
 import time
-from enum import Enum
-from typing import List, Optional, Tuple, Deque
 from collections import deque
+from dataclasses import dataclass
+from enum import Enum
+from typing import Deque, List, Optional, Tuple
 
 from chat_cleaner_handler import cleanup_answer
 from vkbottle.bot import Message
@@ -65,7 +66,55 @@ BUFF_SHORT_NAMES: dict[str, str] = {
     "BlessOfGnome": "гнома",
 }
 
+# Расовые благословения и их буквы в фильтре токена
+RACE_EFFECTS: frozenset[str] = frozenset({
+    "BlessOfHuman",
+    "BlessOfElf",
+    "BlessOfOrk",
+    "BlessOfGoblin",
+    "BlessOfGnome",
+    "BlessOfDemon",
+    "BlessOfUndead",
+})
+RACE_EFFECT_TO_LETTER: dict[str, str] = {
+    effect: letter
+    for letter, effect in BUFF_LETTER_MAP.items()
+    if effect in RACE_EFFECTS
+}
+RACE_LETTERS: frozenset[str] = frozenset(RACE_EFFECT_TO_LETTER.values())
+
 COOLDOWN_SECONDS = 60          # 1 минута между использованиями одного токена
+VOICE_THRESHOLD = 5            # больше этого числа голосов — можно любой запрошенный баф
+
+
+@dataclass
+class BufferToken:
+    """Токен бафера и ограничения из секрета."""
+    token: str
+    limited: bool               # L — перед бафом проверяются голоса токена
+    races: frozenset[str]       # буквы рас для работы в лимитированном режиме
+    last_used: float = 0.0
+
+
+def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
+    """Разобрать фильтр токена из секретов.
+
+    Формат: ``Lр``, где ``L`` (необязательный префикс) означает, что токен
+    лимитирован: перед бафом проверяются его голоса, а при недостатке/ошибке
+    проверки доступны только расовые бафы. ``р`` — одна или две буквы рас
+    (ч, э, о, г, м, д, н). Старый формат с буквами бафов поддерживается: из
+    него тоже извлекаются только буквы рас.
+    """
+    text = (raw or "").strip()
+    limited = False
+    if text and text[0].upper() in ("L", "Л"):
+        limited = True
+        text = text[1:]
+
+    races = frozenset(ch for ch in text if ch in RACE_LETTERS)
+    if len(races) > 2:
+        logger.warning("В фильтре токена указано больше двух рас: %s", races)
+    return limited, races
 
 
 class BuffApplyResult(Enum):
@@ -87,11 +136,11 @@ class BuffsHandler(BaseCommandHandler):
     """
 
     def __init__(self):
-        # Токены: (wd_token, доступные_буквы, last_used_timestamp)
         raw = TokenStorage.BuffersTokens()
-        self._tokens: List[Tuple[str, str, float]] = [
-            (t[0], t[1], 0.0) for t in raw
-        ]
+        self._tokens: List[BufferToken] = []
+        for token, raw_filter in raw:
+            limited, races = parse_buffer_filter(raw_filter)
+            self._tokens.append(BufferToken(token, limited, races))
 
         self.request_queue: Deque[Tuple[List[str], Message]] = deque()
         self._processor_task: Optional[asyncio.Task] = None
@@ -136,20 +185,62 @@ class BuffsHandler(BaseCommandHandler):
 
         return BuffApplyResult.SUCCESS
 
-    def _can_token_apply(self, token: Tuple[str, str, float], effect_type: str) -> bool:
-        """Проверить, подходит ли токен для эффекта по буквам-фильтру."""
-        _, available_letters, _ = token
-        for letter, wd_type in BUFF_LETTER_MAP.items():
-            if wd_type == effect_type:
-                return letter in available_letters
-        return False
+    async def _get_voices(self, token: BufferToken) -> Optional[int]:
+        """Получить текущее число голосов бафера через GetCharacterInfo."""
+        try:
+            data = await wd_client.get_character_info(token.token)
+        except WdForbiddenScopeError:
+            logger.warning(
+                "Token %s has no character_info scope; using it as limited",
+                token.token[:20],
+            )
+            token.limited = True
+            return None
+        except WdInvalidTokenError:
+            logger.warning("Invalid WD token: %s", token.token[:20])
+            return None
+        except Exception as e:
+            logger.exception(
+                "Unexpected error getting character info for %s: %s",
+                token.token[:20], e,
+            )
+            return None
 
-    def _mark_token_used(self, token: str) -> None:
+        info = data.get("info")
+        if not isinstance(info, dict):
+            logger.warning("GetCharacterInfo returned no info for %s", token.token[:20])
+            return None
+        try:
+            return int(info.get("voices"))
+        except (TypeError, ValueError):
+            logger.warning("GetCharacterInfo returned no voices for %s", token.token[:20])
+            return None
+
+    def _is_allowed_race(self, token: BufferToken, effect_type: str) -> bool:
+        """Можно ли токену наложить этот расовый баф."""
+        letter = RACE_EFFECT_TO_LETTER.get(effect_type)
+        return letter is not None and letter in token.races
+
+    async def _can_token_apply(self, token: BufferToken, effect_type: str) -> bool:
+        """Проверить, можно ли этим токеном наложить эффект.
+
+        Обычный токен (без ``L``) голоса не проверяет и может наложить любой
+        запрошенный баф. Лимитированный токен проверяет голоса: при их
+        количестве больше VOICE_THRESHOLD доступен любой запрошенный баф, а
+        при малом количестве или невозможности проверки — только расовый баф
+        из фильтра.
+        """
+        if not token.limited:
+            return True
+
+        voices = await self._get_voices(token)
+        if voices is not None and voices > VOICE_THRESHOLD:
+            return True
+        return self._is_allowed_race(token, effect_type)
+
+    def _mark_token_used(self, token: BufferToken) -> None:
         """Обновить last_used timestamp токена после успешного применения."""
-        for i, (t, letters, _) in enumerate(self._tokens):
-            if t == token:
-                self._tokens[i] = (t, letters, time.monotonic())
-                break
+        token.last_used = time.monotonic()
 
     async def _apply_effect_with_retry(
         self, effect_type: str, player_id: int, message: Message
@@ -157,13 +248,13 @@ class BuffsHandler(BaseCommandHandler):
         """Применить один эффект, перебирая токены и дожидаясь кулдауна, пока не выйдет."""
         name = BUFF_RUSSIAN_NAMES.get(effect_type, effect_type)
 
-        active = [t for t in self._tokens if self._can_token_apply(t, effect_type)]
+        active = list(self._tokens)
         if not active:
             await cleanup_answer(message, f"Нет апо для {name}")
             return False
 
         # Токены, которые для этого запроса уже бесполезны:
-        #  - нет голосов (за время ожидания кд голоса не появятся)
+        #  - голосов мало/нет прав на профиль, а баф не расовый из фильтра
         #  - неверный токен / нет scope / ошибка (постоянная проблема)
         skipped: set[str] = set()
 
@@ -173,11 +264,18 @@ class BuffsHandler(BaseCommandHandler):
             # Готовые к попытке: кд прошёл и токен ещё не отброшен
             ready = [
                 t for t in active
-                if t[0] not in skipped and now - t[2] >= COOLDOWN_SECONDS
+                if t.token not in skipped
+                and now - t.last_used >= COOLDOWN_SECONDS
             ]
 
-            for token, _, _ in ready:
-                result = await self._apply_single_buff(effect_type, player_id, token)
+            for token in ready:
+                if not await self._can_token_apply(token, effect_type):
+                    skipped.add(token.token)
+                    continue
+
+                result = await self._apply_single_buff(
+                    effect_type, player_id, token.token
+                )
 
                 if result is BuffApplyResult.SUCCESS:
                     self._mark_token_used(token)
@@ -190,7 +288,7 @@ class BuffsHandler(BaseCommandHandler):
                     BuffApplyResult.ERROR,
                 ):
                     # Этот токен не подходит — пробуем следующий
-                    skipped.add(token)
+                    skipped.add(token.token)
                     continue
 
                 if result is BuffApplyResult.CHARACTER_ON_COOLDOWN:
@@ -209,15 +307,16 @@ class BuffsHandler(BaseCommandHandler):
             now = time.monotonic()
             pending = [
                 t for t in active
-                if t[0] not in skipped and now - t[2] < COOLDOWN_SECONDS
+                if t.token not in skipped
+                and now - t.last_used < COOLDOWN_SECONDS
             ]
 
             if not pending:
                 await cleanup_answer(message, f"Не удалось применить {name}")
                 return False
 
-            earliest = min(pending, key=lambda t: t[2])
-            wait = COOLDOWN_SECONDS - (now - earliest[2])
+            earliest = min(pending, key=lambda t: t.last_used)
+            wait = COOLDOWN_SECONDS - (now - earliest.last_used)
             if wait > 0:
                 await asyncio.sleep(wait)
 

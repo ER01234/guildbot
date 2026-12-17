@@ -13,7 +13,7 @@
 {
   "AI_STUDIO_API_KEY": "<ваш ключ>",
   "VK_JIBRILL_TOKEN": "vk1.a....",
-  "WD_BUFFERS_TOKENS": [["wd1_live_...", "эчуаз"], ["wd1_live_...", "чоуаз"]],
+  "WD_BUFFERS_TOKENS": [["wd1_live_...", "Lэч"], ["wd1_live_...", "чо"]],
   "WD_PALADINS_TOKENS": [["wd1_live_...", "в"]],
   "WD_WARLOCKS_TOKENS": [],
   "AUTOPOST_TOKEN": ""
