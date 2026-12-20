@@ -83,8 +83,15 @@ RACE_EFFECT_TO_LETTER: dict[str, str] = {
 }
 RACE_LETTERS: frozenset[str] = frozenset(RACE_EFFECT_TO_LETTER.values())
 
+# Обычные благословения (не расовые): удача, атака, защита
+GENERIC_EFFECTS: frozenset[str] = frozenset({
+    "BlessOfLuck",
+    "BlessOfAttack",
+    "BlessOfDefense",
+})
+
 COOLDOWN_SECONDS = 60          # 1 минута между использованиями одного токена
-VOICE_THRESHOLD = 5            # больше этого числа голосов — можно любой запрошенный баф
+VOICE_THRESHOLD = 5            # больше этого числа голосов — можно обычные (не расовые) бафы
 
 
 @dataclass
@@ -100,10 +107,10 @@ def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
     """Разобрать фильтр токена из секретов.
 
     Формат: ``Lр``, где ``L`` (необязательный префикс) означает, что токен
-    лимитирован: перед бафом проверяются его голоса, а при недостатке/ошибке
-    проверки доступны только расовые бафы. ``р`` — одна или две буквы рас
-    (ч, э, о, г, м, д, н). Старый формат с буквами бафов поддерживается: из
-    него тоже извлекаются только буквы рас.
+    лимитирован: его голоса проверяются перед обычными бафами. ``р`` — одна
+    или две буквы рас (ч, э, о, г, м, д, н): эти расовые бафы доступны токену
+    всегда. Старый формат с буквами бафов поддерживается: из него тоже
+    извлекаются только буквы рас.
     """
     text = (raw or "").strip()
     limited = False
@@ -224,19 +231,21 @@ class BuffsHandler(BaseCommandHandler):
     async def _can_token_apply(self, token: BufferToken, effect_type: str) -> bool:
         """Проверить, можно ли этим токеном наложить эффект.
 
-        Обычный токен (без ``L``) голоса не проверяет и может наложить любой
-        запрошенный баф. Лимитированный токен проверяет голоса: при их
-        количестве больше VOICE_THRESHOLD доступен любой запрошенный баф, а
-        при малом количестве или невозможности проверки — только расовый баф
-        из фильтра.
+        Расовые бафы доступны токену всегда, если раса есть в его фильтре.
+        Обычные бафы (удача, атака, защита) доступны обычному токену без
+        проверки голосов, а лимитированному — только при количестве голосов
+        больше VOICE_THRESHOLD. Если проверить голоса не удалось, лимитированный
+        токен работает только с расовыми бафами из фильтра.
         """
+        if self._is_allowed_race(token, effect_type):
+            return True
+        if effect_type not in GENERIC_EFFECTS:
+            return False
         if not token.limited:
             return True
 
         voices = await self._get_voices(token)
-        if voices is not None and voices > VOICE_THRESHOLD:
-            return True
-        return self._is_allowed_race(token, effect_type)
+        return voices is not None and voices > VOICE_THRESHOLD
 
     def _mark_token_used(self, token: BufferToken) -> None:
         """Обновить last_used timestamp токена после успешного применения."""
@@ -254,7 +263,8 @@ class BuffsHandler(BaseCommandHandler):
             return False
 
         # Токены, которые для этого запроса уже бесполезны:
-        #  - голосов мало/нет прав на профиль, а баф не расовый из фильтра
+        #  - раса не входит в фильтр токена
+        #  - голосов мало/нет прав на профиль, а баф обычный (не расовый)
         #  - неверный токен / нет scope / ошибка (постоянная проблема)
         skipped: set[str] = set()
 
