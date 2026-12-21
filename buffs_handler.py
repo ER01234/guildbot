@@ -2,9 +2,9 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Deque, List, Optional, Tuple
+from typing import Callable, Deque, List, Optional, Sequence, Tuple
 
 from chat_cleaner_handler import cleanup_answer
 from vkbottle.bot import Message
@@ -92,15 +92,50 @@ GENERIC_EFFECTS: frozenset[str] = frozenset({
 
 COOLDOWN_SECONDS = 60          # 1 минута между использованиями одного токена
 VOICE_THRESHOLD = 5            # больше этого числа голосов — можно обычные (не расовые) бафы
+# ON_COOLDOWN от сервера может прийти и после локального кд: игровые таймеры
+# расходятся, а у благословений апостола кд может быть длиннее минуты. Столько
+# раз пробуем дождаться бафера, прежде чем сказать, что его кд не закончился.
+MAX_ON_COOLDOWN_RETRIES = 20
+
+REASON_NO_RACE = "нет бафера с нужной расой"
+REASON_NO_GENERIC = "нет подходящего бафера"
+REASON_NO_TOKENS = "нет баферов"
+REASON_COOLDOWN = "не дождались кулдауна бафера"
+REASON_VOICES = "у бафера недостаточно голосов"
+REASON_FORBIDDEN = "у бафера нет прав на социальные эффекты"
+REASON_INVALID = "недействительный токен бафера"
+REASON_API_ERROR = "ошибка API"
+REASON_CONDITIONS = "не выполнены условия"
+REASON_TARGET = "цель не найдена в игре"
+REASON_UNSUPPORTED = "эффект не поддерживается"
 
 
 @dataclass
 class BufferToken:
     """Токен бафера и ограничения из секрета."""
     token: str
-    limited: bool               # L — перед бафом проверяются голоса токена
-    races: frozenset[str]       # буквы рас для работы в лимитированном режиме
-    last_used: float = 0.0
+    limited: bool               # L — перед обычными бафами проверяются голоса токена
+    races: frozenset[str]       # буквы рас, бафы которых доступны токену всегда
+    last_used: Optional[float] = None
+
+
+@dataclass
+class BuffOrder:
+    """Один заказ пользователя и результат его выполнения."""
+    player_id: int
+    effect_types: List[str]
+    message: Message
+    applied: List[str] = field(default_factory=list)
+    failures: List[Tuple[str, str]] = field(default_factory=list)
+    target_not_found: bool = False
+
+
+@dataclass
+class EffectOutcome:
+    """Итог попытки применить один эффект заказа."""
+    success: bool
+    reason: Optional[str] = None
+    target_not_found: bool = False
 
 
 def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
@@ -127,8 +162,8 @@ def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
 class BuffApplyResult(Enum):
     """Результат попытки применения одного эффекта одним токеном."""
     SUCCESS = "success"
-    INSUFFICIENT_VOICES = "insufficient_voices"      # у токена закончились голоса
-    CHARACTER_ON_COOLDOWN = "character_on_cooldown"  # цель на кулдауне (не зависит от токена)
+    INSUFFICIENT_VOICES = "insufficient_voices"
+    ON_COOLDOWN = "on_cooldown"
     TARGET_NOT_FOUND = "target_not_found"
     CONDITIONS_NOT_MET = "conditions_not_met"
     FORBIDDEN_SCOPE = "forbidden_scope"
@@ -139,20 +174,39 @@ class BuffApplyResult(Enum):
 class BuffsHandler(BaseCommandHandler):
     """
     Обработчик команд бафов.
-    Прямой вызов WellDungeon API с локальным кулдауном токенов.
+
+    Заказы выполняются по очереди (FIFO). Внутри заказа эффекты идут в
+    порядке, указанном пользователем. Если подходящий бафер занят, очередь
+    ждёт его кд; если бафера с нужной расой нет вообще — заказ завершается
+    с понятным сообщением, а остальные эффекты всё равно пытаемся применить.
     """
 
-    def __init__(self):
-        raw = TokenStorage.BuffersTokens()
+    def __init__(
+        self,
+        tokens: Optional[Sequence[Tuple[str, str]]] = None,
+        api=None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep=None,
+        cleanup=None,
+    ):
+        raw = TokenStorage.BuffersTokens() if tokens is None else tokens
         self._tokens: List[BufferToken] = []
         for token, raw_filter in raw:
             limited, races = parse_buffer_filter(raw_filter)
             self._tokens.append(BufferToken(token, limited, races))
 
-        self.request_queue: Deque[Tuple[List[str], Message]] = deque()
-        self._processor_task: Optional[asyncio.Task] = None
+        self._api = api or wd_client
+        self._clock = clock
+        self._sleep = sleep or asyncio.sleep
+        self._cleanup = cleanup or cleanup_answer
+
+        # Текущий заказ остаётся в начале очереди, пока не обработан. Это
+        # нужно, чтобы учитывать его оставшиеся расовые бафы при выборе
+        # токена для обычного бафа.
+        self._orders: Deque[BuffOrder] = deque()
+        self._queue_event = asyncio.Event()
         self._queue_lock = asyncio.Lock()
-        self._processing_lock = asyncio.Lock()
+        self._processor_task: Optional[asyncio.Task] = None
 
     async def _get_player_id(self, message: Message) -> int:
         reply = getattr(message, "reply_message", None)
@@ -167,7 +221,7 @@ class BuffsHandler(BaseCommandHandler):
         self, effect_type: str, player_id: int, token: str
     ) -> BuffApplyResult:
         try:
-            await wd_client.apply_social_effect(
+            await self._api.apply_social_effect(
                 token=token,
                 player_id=player_id,
                 effect_type=effect_type,
@@ -175,7 +229,7 @@ class BuffsHandler(BaseCommandHandler):
         except WdInsufficientVoicesError:
             return BuffApplyResult.INSUFFICIENT_VOICES
         except WdOnCooldownError:
-            return BuffApplyResult.CHARACTER_ON_COOLDOWN
+            return BuffApplyResult.ON_COOLDOWN
         except WdTargetNotFoundError:
             return BuffApplyResult.TARGET_NOT_FOUND
         except WdConditionsNotMetError:
@@ -195,7 +249,7 @@ class BuffsHandler(BaseCommandHandler):
     async def _get_voices(self, token: BufferToken) -> Optional[int]:
         """Получить текущее число голосов бафера через GetCharacterInfo."""
         try:
-            data = await wd_client.get_character_info(token.token)
+            data = await self._api.get_character_info(token.token)
         except WdForbiddenScopeError:
             logger.warning(
                 "Token %s has no character_info scope; using it as limited",
@@ -228,142 +282,304 @@ class BuffsHandler(BaseCommandHandler):
         letter = RACE_EFFECT_TO_LETTER.get(effect_type)
         return letter is not None and letter in token.races
 
-    async def _can_token_apply(self, token: BufferToken, effect_type: str) -> bool:
-        """Проверить, можно ли этим токеном наложить эффект.
-
-        Расовые бафы доступны токену всегда, если раса есть в его фильтре.
-        Обычные бафы (удача, атака, защита) доступны обычному токену без
-        проверки голосов, а лимитированному — только при количестве голосов
-        больше VOICE_THRESHOLD. Если проверить голоса не удалось, лимитированный
-        токен работает только с расовыми бафами из фильтра.
-        """
-        if self._is_allowed_race(token, effect_type):
-            return True
-        if effect_type not in GENERIC_EFFECTS:
-            return False
+    async def _can_apply_generic(self, token: BufferToken) -> bool:
+        """Доступен ли токену обычный баф (с учётом лимитированного режима)."""
         if not token.limited:
             return True
-
         voices = await self._get_voices(token)
         return voices is not None and voices > VOICE_THRESHOLD
 
+    def _pending_race_letters(
+        self, order: BuffOrder, future_effects: Sequence[str]
+    ) -> frozenset[str]:
+        """Расы, бафы которых ещё предстоит применить в текущем и следующих заказах."""
+        letters: set[str] = set()
+        for effect_type in future_effects:
+            letter = RACE_EFFECT_TO_LETTER.get(effect_type)
+            if letter:
+                letters.add(letter)
+
+        for queued in list(self._orders):
+            if queued is order:
+                continue
+            for effect_type in queued.effect_types:
+                letter = RACE_EFFECT_TO_LETTER.get(effect_type)
+                if letter:
+                    letters.add(letter)
+        return frozenset(letters)
+
+    def _sole_race_tokens(self, race_letters: frozenset[str]) -> frozenset[str]:
+        """Токены, которые являются единственным бафером для нужной расы.
+
+        Такой токен нельзя тратить на обычный баф, пока расовый заказ ещё в
+        очереди: иначе расовый баф будет ждать лишний кд или останется без
+        бафера. Если у расы есть несколько токенов, резервировать все смысла
+        нет — очередь сама дождётся свободного.
+        """
+        protected: set[str] = set()
+        for letter in race_letters:
+            providers = [t.token for t in self._tokens if letter in t.races]
+            if len(providers) == 1:
+                protected.add(providers[0])
+        return frozenset(protected)
+
+    async def _select_candidates(
+        self, effect_type: str
+    ) -> Tuple[List[BufferToken], Optional[str]]:
+        """Подобрать подходящие токены для эффекта."""
+        if not self._tokens:
+            return [], REASON_NO_TOKENS
+
+        if effect_type in RACE_EFFECTS:
+            candidates = [
+                t for t in self._tokens
+                if self._is_allowed_race(t, effect_type)
+            ]
+            if not candidates:
+                return [], REASON_NO_RACE
+            return candidates, None
+
+        if effect_type not in GENERIC_EFFECTS:
+            return [], REASON_UNSUPPORTED
+
+        candidates = []
+        for token in self._tokens:
+            if await self._can_apply_generic(token):
+                candidates.append(token)
+
+        if not candidates:
+            return [], REASON_NO_GENERIC
+        return candidates, None
+
+    def _candidates_with_reservation(
+        self,
+        effect_type: str,
+        order: BuffOrder,
+        future_effects: Sequence[str],
+        candidates: Sequence[BufferToken],
+        unavailable: set[str],
+    ) -> List[BufferToken]:
+        """Убрать уже отработавшие токены и защитить баферы нужных рас.
+
+        Резерв пересчитывается перед каждой попыткой: пока заказ ждёт кд,
+        может прийти следующий заказ с расовым бафом, и единственного
+        бафера этой расы уже нельзя тратить на обычный баф.
+        """
+        available = [t for t in candidates if t.token not in unavailable]
+        if effect_type not in GENERIC_EFFECTS:
+            return available
+
+        race_letters = self._pending_race_letters(order, future_effects)
+        protected = self._sole_race_tokens(race_letters)
+        safe_candidates = [t for t in available if t.token not in protected]
+        # Если другого подходящего токена нет, лучше применить обычный баф
+        # первым, чем оставить заказ без него; расовый всё равно дождётся кд.
+        return safe_candidates or available
+
     def _mark_token_used(self, token: BufferToken) -> None:
-        """Обновить last_used timestamp токена после успешного применения."""
-        token.last_used = time.monotonic()
+        """Обновить время использования токена после успешного применения."""
+        token.last_used = self._clock()
+
+    @staticmethod
+    def _token_is_ready(token: BufferToken, now: float) -> bool:
+        """Готов ли токен к использованию (ещё не использовался или кд прошёл)."""
+        return token.last_used is None or now - token.last_used >= COOLDOWN_SECONDS
 
     async def _apply_effect_with_retry(
-        self, effect_type: str, player_id: int, message: Message
-    ) -> bool:
-        """Применить один эффект, перебирая токены и дожидаясь кулдауна, пока не выйдет."""
-        name = BUFF_RUSSIAN_NAMES.get(effect_type, effect_type)
+        self,
+        effect_type: str,
+        order: BuffOrder,
+        future_effects: Sequence[str],
+    ) -> EffectOutcome:
+        """Применить один эффект, дожидаясь подходящего бафера и его кд."""
+        candidates, reason = await self._select_candidates(effect_type)
+        if not candidates:
+            return EffectOutcome(False, reason)
 
-        active = list(self._tokens)
-        if not active:
-            await cleanup_answer(message, f"Нет апо для {name}")
-            return False
-
-        # Токены, которые для этого запроса уже бесполезны:
-        #  - раса не входит в фильтр токена
-        #  - голосов мало/нет прав на профиль, а баф обычный (не расовый)
-        #  - неверный токен / нет scope / ошибка (постоянная проблема)
-        skipped: set[str] = set()
+        unavailable: set[str] = set()
+        cooldown_attempts: dict[str, int] = {}
+        last_reason: Optional[str] = None
 
         while True:
-            now = time.monotonic()
+            usable = self._candidates_with_reservation(
+                effect_type, order, future_effects, candidates, unavailable
+            )
+            if not usable:
+                return EffectOutcome(False, last_reason or REASON_NO_GENERIC)
 
-            # Готовые к попытке: кд прошёл и токен ещё не отброшен
+            now = self._clock()
             ready = [
-                t for t in active
-                if t.token not in skipped
-                and now - t.last_used >= COOLDOWN_SECONDS
+                t for t in usable
+                if self._token_is_ready(t, now)
             ]
 
             for token in ready:
-                if not await self._can_token_apply(token, effect_type):
-                    skipped.add(token.token)
+                # Пока шёл предыдущий запрос к API, в очередь мог попасть
+                # расовый заказ. Перед следующим вызовом резерв пересчитываем.
+                still_usable = self._candidates_with_reservation(
+                    effect_type, order, future_effects, candidates, unavailable
+                )
+                if token not in still_usable:
                     continue
 
                 result = await self._apply_single_buff(
-                    effect_type, player_id, token.token
+                    effect_type, order.player_id, token.token
                 )
 
                 if result is BuffApplyResult.SUCCESS:
                     self._mark_token_used(token)
-                    return True
+                    return EffectOutcome(True)
 
-                if result in (
-                    BuffApplyResult.INSUFFICIENT_VOICES,
-                    BuffApplyResult.FORBIDDEN_SCOPE,
-                    BuffApplyResult.INVALID_TOKEN,
-                    BuffApplyResult.ERROR,
-                ):
-                    # Этот токен не подходит — пробуем следующий
-                    skipped.add(token.token)
+                if result is BuffApplyResult.ON_COOLDOWN:
+                    # Это кулдаун бафера, а не отказ: даём ему ещё один
+                    # интервал. Если сервер не отпускает слишком долго —
+                    # отказываемся от этого токена, чтобы не держать очередь.
+                    attempts = cooldown_attempts.get(token.token, 0) + 1
+                    cooldown_attempts[token.token] = attempts
+                    token.last_used = self._clock()
+                    last_reason = REASON_COOLDOWN
+                    if attempts > MAX_ON_COOLDOWN_RETRIES:
+                        unavailable.add(token.token)
                     continue
 
-                if result is BuffApplyResult.CHARACTER_ON_COOLDOWN:
-                    await cleanup_answer(message, f"Персонаж на кулдауне для {name}")
-                    return False
-
                 if result is BuffApplyResult.TARGET_NOT_FOUND:
-                    await cleanup_answer(message, "Цель не найдена в игре")
-                    return False
+                    return EffectOutcome(False, REASON_TARGET, target_not_found=True)
 
                 if result is BuffApplyResult.CONDITIONS_NOT_MET:
-                    return False
+                    # Условия могут зависеть от конкретного бафера (класс,
+                    # уровень), поэтому пробуем остальные подходящие токены.
+                    unavailable.add(token.token)
+                    last_reason = REASON_CONDITIONS
+                    continue
 
-            # Никто из готовых не смог применить.
-            # Остались ли токены на кд, на которые есть смысл подождать?
-            now = time.monotonic()
-            pending = [
-                t for t in active
-                if t.token not in skipped
-                and now - t.last_used < COOLDOWN_SECONDS
-            ]
+                if result is BuffApplyResult.INSUFFICIENT_VOICES:
+                    unavailable.add(token.token)
+                    last_reason = REASON_VOICES
+                    continue
 
-            if not pending:
-                await cleanup_answer(message, f"Не удалось применить {name}")
-                return False
+                if result is BuffApplyResult.FORBIDDEN_SCOPE:
+                    unavailable.add(token.token)
+                    last_reason = REASON_FORBIDDEN
+                    continue
 
-            earliest = min(pending, key=lambda t: t.last_used)
-            wait = COOLDOWN_SECONDS - (now - earliest.last_used)
-            if wait > 0:
-                await asyncio.sleep(wait)
+                if result is BuffApplyResult.INVALID_TOKEN:
+                    unavailable.add(token.token)
+                    last_reason = REASON_INVALID
+                    continue
 
-    async def _process_user_request(
-        self, effect_types: List[str], message: Message
-    ):
-        player_id = await self._get_player_id(message)
-        applied_effects: List[str] = []
+                # WdInternalError и прочие неожиданные ошибки этого токена.
+                unavailable.add(token.token)
+                last_reason = REASON_API_ERROR
 
-        for effect_type in effect_types:
-            ok = await self._apply_effect_with_retry(effect_type, player_id, message)
-            if ok:
-                applied_effects.append(effect_type)
-
-        # Итоговое уведомление
-        if applied_effects:
-            names = [BUFF_SHORT_NAMES.get(e, e) for e in applied_effects]
-            await cleanup_answer(message,
-                f"Благословения применены: {', '.join(names)}"
+            remaining = self._candidates_with_reservation(
+                effect_type, order, future_effects, candidates, unavailable
             )
+            if not remaining:
+                return EffectOutcome(False, last_reason or REASON_NO_GENERIC)
 
-    async def _queue_processor(self):
-        while True:
-            item = None
-            async with self._queue_lock:
-                if self.request_queue:
-                    item = self.request_queue.popleft()
-
-            if not item:
-                await asyncio.sleep(1)
+            now = self._clock()
+            earliest = min(
+                remaining,
+                key=lambda t: t.last_used if t.last_used is not None else now,
+            )
+            if earliest.last_used is None:
+                # Такой токен должен был попасть в ready; защищаемся от
+                # бесконечного цикла из-за неожиданного состояния.
+                await self._sleep(0.01)
                 continue
 
-            effect_types, message = item
-            async with self._processing_lock:
-                await self._process_user_request(effect_types, message)
+            wait = COOLDOWN_SECONDS - (now - earliest.last_used)
+            if wait > 0:
+                await self._sleep(wait)
+            else:
+                # Защита от очень маленькой разницы часов: не крутим цикл
+                # без передачи управления event loop.
+                await self._sleep(0.01)
 
-    def _ensure_processor_running(self):
+    async def _process_order(self, order: BuffOrder) -> None:
+        remaining = list(order.effect_types)
+
+        while remaining:
+            effect_type = remaining[0]
+            future_effects = remaining[1:]
+            outcome = await self._apply_effect_with_retry(
+                effect_type, order, future_effects
+            )
+            remaining.pop(0)
+
+            if outcome.success:
+                order.applied.append(effect_type)
+                continue
+
+            order.failures.append((effect_type, outcome.reason or REASON_API_ERROR))
+            if outcome.target_not_found:
+                order.target_not_found = True
+                break
+
+        await self._send_order_result(order)
+
+    @staticmethod
+    def _format_order_result(order: BuffOrder) -> str:
+        applied = [BUFF_SHORT_NAMES.get(e, e) for e in order.applied]
+        by_reason: dict[str, List[str]] = {}
+        for effect_type, reason in order.failures:
+            by_reason.setdefault(reason, []).append(
+                BUFF_SHORT_NAMES.get(effect_type, effect_type)
+            )
+
+        failed_parts = [
+            f"{', '.join(names)} — {reason}"
+            for reason, names in by_reason.items()
+        ]
+
+        if applied and failed_parts:
+            return (
+                f"Благословения применены: {', '.join(applied)}. "
+                f"Не удалось применить: {'; '.join(failed_parts)}"
+            )
+        if applied:
+            return f"Благословения применены: {', '.join(applied)}"
+        if failed_parts:
+            return f"Не удалось применить: {'; '.join(failed_parts)}"
+        return "Не удалось применить бафы"
+
+    async def _send_order_result(self, order: BuffOrder) -> None:
+        await self._cleanup(order.message, self._format_order_result(order))
+
+    async def _queue_processor(self) -> None:
+        while True:
+            order: Optional[BuffOrder] = None
+            async with self._queue_lock:
+                if self._orders:
+                    order = self._orders[0]
+                else:
+                    self._queue_event.clear()
+
+            if order is None:
+                await self._queue_event.wait()
+                continue
+
+            try:
+                await self._process_order(order)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Ошибка обработки заказа бафов")
+                try:
+                    await self._cleanup(
+                        order.message,
+                        "Не удалось обработать заказ бафов — попробуйте позже",
+                    )
+                except Exception:
+                    logger.exception("Не удалось отправить сообщение об ошибке бафов")
+            finally:
+                async with self._queue_lock:
+                    if self._orders and self._orders[0] is order:
+                        self._orders.popleft()
+                    if not self._orders:
+                        self._queue_event.clear()
+
+    def _ensure_processor_running(self) -> None:
         if self._processor_task is None or self._processor_task.done():
             self._processor_task = asyncio.create_task(self._queue_processor())
 
@@ -372,11 +588,9 @@ class BuffsHandler(BaseCommandHandler):
         if not text or not text.startswith("/баф "):
             return None
 
-        self._ensure_processor_running()
-
         parts = text.split()
-        if len(parts) < 2:
-            await cleanup_answer(message,"Укажите буквы эффектов")
+        if len(parts) < 2 or not parts[1]:
+            await self._cleanup(message, "Укажите буквы эффектов")
             return None
 
         letters_arg = parts[1].lower()
@@ -385,16 +599,29 @@ class BuffsHandler(BaseCommandHandler):
         ]
         if invalid_letters:
             valid_chars = ", ".join(BUFF_LETTER_MAP.keys())
-            await cleanup_answer(message,
+            await self._cleanup(message,
                 f"Недопустимые буквы: {', '.join(invalid_letters)}. "
                 f"Допустимые: {valid_chars}"
             )
             return None
 
-        effect_types = [BUFF_LETTER_MAP[ch] for ch in letters_arg]
+        order = BuffOrder(
+            player_id=await self._get_player_id(message),
+            effect_types=[BUFF_LETTER_MAP[ch] for ch in letters_arg],
+            message=message,
+        )
 
-        await cleanup_answer(message,"Эффекты добавлены в очередь")
+        # Сначала ставим заказ в очередь, и только потом отвечаем в VK:
+        # медленный ответ VK не должен менять порядок заказов или терять
+        # заказ, если отправка подтверждения не удалась.
         async with self._queue_lock:
-            self.request_queue.append((effect_types, message))
+            self._orders.append(order)
+            self._queue_event.set()
+        self._ensure_processor_running()
+
+        try:
+            await self._cleanup(message, "Эффекты добавлены в очередь")
+        except Exception:
+            logger.exception("Не удалось отправить подтверждение добавления бафов")
 
         return None
