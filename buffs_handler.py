@@ -126,7 +126,8 @@ class BuffOrder:
     effect_types: List[str]
     message: Message
     applied: List[str] = field(default_factory=list)
-    failures: List[Tuple[str, str]] = field(default_factory=list)
+    # Причина (или несколько причин от разных баферов) для каждого эффекта.
+    failures: List[Tuple[str, Tuple[str, ...]]] = field(default_factory=list)
     target_not_found: bool = False
 
 
@@ -134,8 +135,12 @@ class BuffOrder:
 class EffectOutcome:
     """Итог попытки применить один эффект заказа."""
     success: bool
-    reason: Optional[str] = None
+    reasons: Tuple[str, ...] = ()
     target_not_found: bool = False
+
+    @property
+    def reason(self) -> Optional[str]:
+        return self.reasons[0] if self.reasons else None
 
 
 def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
@@ -144,12 +149,12 @@ def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
     Формат: ``Lр``, где ``L`` (необязательный префикс) означает, что токен
     лимитирован: его голоса проверяются перед обычными бафами. ``р`` — одна
     или две буквы рас (ч, э, о, г, м, д, н): эти расовые бафы доступны токену
-    всегда. Старый формат с буквами бафов поддерживается: из него тоже
-    извлекаются только буквы рас.
+    всегда. Регистр букв не важен. Старый формат с буквами бафов
+    поддерживается: из него тоже извлекаются только буквы рас.
     """
-    text = (raw or "").strip()
+    text = (raw or "").strip().lower()
     limited = False
-    if text and text[0].upper() in ("L", "Л"):
+    if text and text[0] in ("l", "л"):
         limited = True
         text = text[1:]
 
@@ -226,13 +231,26 @@ class BuffsHandler(BaseCommandHandler):
                 player_id=player_id,
                 effect_type=effect_type,
             )
-        except WdInsufficientVoicesError:
+        except WdInsufficientVoicesError as e:
+            logger.warning(
+                "WD INSUFFICIENT_VOICES: effect=%s player=%s token=%s…: %s",
+                effect_type, player_id, token[:12], e.message,
+            )
             return BuffApplyResult.INSUFFICIENT_VOICES
-        except WdOnCooldownError:
+        except WdOnCooldownError as e:
+            logger.debug(
+                "WD ON_COOLDOWN: effect=%s player=%s token=%s…: %s",
+                effect_type, player_id, token[:12], e.message,
+            )
             return BuffApplyResult.ON_COOLDOWN
         except WdTargetNotFoundError:
+            logger.warning("WD TARGET_NOT_FOUND: effect=%s player=%s", effect_type, player_id)
             return BuffApplyResult.TARGET_NOT_FOUND
-        except WdConditionsNotMetError:
+        except WdConditionsNotMetError as e:
+            logger.info(
+                "WD CONDITIONS_NOT_MET: effect=%s player=%s token=%s…: %s",
+                effect_type, player_id, token[:12], e.message,
+            )
             return BuffApplyResult.CONDITIONS_NOT_MET
         except WdForbiddenScopeError:
             logger.warning("Token %s has no social_effects scope", token[:20])
@@ -246,16 +264,24 @@ class BuffsHandler(BaseCommandHandler):
 
         return BuffApplyResult.SUCCESS
 
-    async def _get_voices(self, token: BufferToken) -> Optional[int]:
+    async def _get_voices(
+        self, token: BufferToken, mark_limited: bool = True
+    ) -> Optional[int]:
         """Получить текущее число голосов бафера через GetCharacterInfo."""
         try:
             data = await self._api.get_character_info(token.token)
         except WdForbiddenScopeError:
-            logger.warning(
-                "Token %s has no character_info scope; using it as limited",
-                token.token[:20],
-            )
-            token.limited = True
+            if mark_limited:
+                logger.warning(
+                    "Token %s has no character_info scope; using it as limited",
+                    token.token[:20],
+                )
+                token.limited = True
+            else:
+                logger.warning(
+                    "Token %s has no character_info scope; cannot check voices",
+                    token.token[:20],
+                )
             return None
         except WdInvalidTokenError:
             logger.warning("Invalid WD token: %s", token.token[:20])
@@ -394,18 +420,28 @@ class BuffsHandler(BaseCommandHandler):
         """Применить один эффект, дожидаясь подходящего бафера и его кд."""
         candidates, reason = await self._select_candidates(effect_type)
         if not candidates:
-            return EffectOutcome(False, reason)
+            return EffectOutcome(False, (reason,) if reason else ())
 
         unavailable: set[str] = set()
         cooldown_attempts: dict[str, int] = {}
-        last_reason: Optional[str] = None
+        # Несколько баферов могут вернуть разные причины. Нельзя оставлять
+        # только последнюю: тогда ошибка одного токена маскирует настоящую
+        # причину отказа другого (например, «условия» у бафера с голосами).
+        failure_reasons: List[str] = []
+        default_reason = (
+            REASON_NO_RACE if effect_type in RACE_EFFECTS else REASON_NO_GENERIC
+        )
+
+        def remember(reason_text: str) -> None:
+            if reason_text not in failure_reasons:
+                failure_reasons.append(reason_text)
 
         while True:
             usable = self._candidates_with_reservation(
                 effect_type, order, future_effects, candidates, unavailable
             )
             if not usable:
-                return EffectOutcome(False, last_reason or REASON_NO_GENERIC)
+                return EffectOutcome(False, tuple(failure_reasons) or (default_reason,))
 
             now = self._clock()
             ready = [
@@ -437,45 +473,58 @@ class BuffsHandler(BaseCommandHandler):
                     attempts = cooldown_attempts.get(token.token, 0) + 1
                     cooldown_attempts[token.token] = attempts
                     token.last_used = self._clock()
-                    last_reason = REASON_COOLDOWN
                     if attempts > MAX_ON_COOLDOWN_RETRIES:
                         unavailable.add(token.token)
+                        remember(REASON_COOLDOWN)
                     continue
 
                 if result is BuffApplyResult.TARGET_NOT_FOUND:
-                    return EffectOutcome(False, REASON_TARGET, target_not_found=True)
+                    return EffectOutcome(
+                        False, (REASON_TARGET,), target_not_found=True
+                    )
 
                 if result is BuffApplyResult.CONDITIONS_NOT_MET:
                     # Условия могут зависеть от конкретного бафера (класс,
                     # уровень), поэтому пробуем остальные подходящие токены.
                     unavailable.add(token.token)
-                    last_reason = REASON_CONDITIONS
+                    remember(REASON_CONDITIONS)
                     continue
 
                 if result is BuffApplyResult.INSUFFICIENT_VOICES:
                     unavailable.add(token.token)
-                    last_reason = REASON_VOICES
+                    remember(REASON_VOICES)
+                    # Для разбора жалоб «голоса точно есть» фиксируем, что
+                    # реально вернул GetCharacterInfo для этого же токена.
+                    # mark_limited=False, чтобы диагностика не меняла режим
+                    # обычного токена.
+                    voices = await self._get_voices(token, mark_limited=False)
+                    logger.warning(
+                        "Бафер %s… после INSUFFICIENT_VOICES: effect=%s "
+                        "player=%s, GetCharacterInfo.voices=%s, limited=%s, races=%s",
+                        token.token[:12], effect_type, order.player_id,
+                        voices, token.limited, sorted(token.races),
+                    )
                     continue
 
                 if result is BuffApplyResult.FORBIDDEN_SCOPE:
                     unavailable.add(token.token)
-                    last_reason = REASON_FORBIDDEN
+                    remember(REASON_FORBIDDEN)
                     continue
 
                 if result is BuffApplyResult.INVALID_TOKEN:
                     unavailable.add(token.token)
-                    last_reason = REASON_INVALID
+                    remember(REASON_INVALID)
                     continue
 
                 # WdInternalError и прочие неожиданные ошибки этого токена.
                 unavailable.add(token.token)
-                last_reason = REASON_API_ERROR
+                remember(REASON_API_ERROR)
 
             remaining = self._candidates_with_reservation(
                 effect_type, order, future_effects, candidates, unavailable
             )
             if not remaining:
-                return EffectOutcome(False, last_reason or REASON_NO_GENERIC)
+                return EffectOutcome(False, tuple(failure_reasons) or (default_reason,))
 
             now = self._clock()
             earliest = min(
@@ -511,7 +560,9 @@ class BuffsHandler(BaseCommandHandler):
                 order.applied.append(effect_type)
                 continue
 
-            order.failures.append((effect_type, outcome.reason or REASON_API_ERROR))
+            order.failures.append(
+                (effect_type, outcome.reasons or (REASON_API_ERROR,))
+            )
             if outcome.target_not_found:
                 order.target_not_found = True
                 break
@@ -521,15 +572,18 @@ class BuffsHandler(BaseCommandHandler):
     @staticmethod
     def _format_order_result(order: BuffOrder) -> str:
         applied = [BUFF_SHORT_NAMES.get(e, e) for e in order.applied]
-        by_reason: dict[str, List[str]] = {}
-        for effect_type, reason in order.failures:
-            by_reason.setdefault(reason, []).append(
+        # Группируем эффекты с одинаковым набором причин. Если у бафера с
+        # голосами были «условия», а у другого — «нет голосов», покажем обе
+        # причины, а не только последнюю.
+        by_reasons: dict[Tuple[str, ...], List[str]] = {}
+        for effect_type, reasons in order.failures:
+            by_reasons.setdefault(tuple(reasons), []).append(
                 BUFF_SHORT_NAMES.get(effect_type, effect_type)
             )
 
         failed_parts = [
-            f"{', '.join(names)} — {reason}"
-            for reason, names in by_reason.items()
+            f"{', '.join(names)} — {', '.join(reasons)}"
+            for reasons, names in by_reasons.items()
         ]
 
         if applied and failed_parts:

@@ -251,7 +251,7 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.handler._process_order(order)
 
         self.assertEqual(order.applied, [])
-        self.assertEqual(order.failures, [(LUCK, bh.REASON_NO_GENERIC)])
+        self.assertEqual(order.failures, [(LUCK, (bh.REASON_NO_GENERIC,))])
         self.assertEqual(api.info_calls, ["L"])
         self.assertEqual(api.calls, [])
 
@@ -300,7 +300,7 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.handler._process_order(order)
 
         self.assertEqual(order.applied, [LUCK, DEFENSE])
-        self.assertEqual(order.failures, [(ELF, bh.REASON_NO_RACE)])
+        self.assertEqual(order.failures, [(ELF, (bh.REASON_NO_RACE,))])
         self.assertEqual(
             sorted(effect for _, _, _, effect in api.applied),
             sorted([LUCK, DEFENSE]),
@@ -456,7 +456,7 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.handler._process_order(second)
 
         self.assertEqual(second.applied, [])
-        self.assertEqual(second.failures, [(ELF, bh.REASON_COOLDOWN)])
+        self.assertEqual(second.failures, [(ELF, (bh.REASON_COOLDOWN,))])
         self.assertIn("не дождались кулдауна бафера", self.notifier.texts[-1])
 
     async def test_conditions_not_met_does_not_stop_other_effects(self):
@@ -470,7 +470,7 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.handler._process_order(order)
 
         self.assertEqual(order.applied, [DEFENSE])
-        self.assertEqual(order.failures, [(LUCK, bh.REASON_CONDITIONS)])
+        self.assertEqual(order.failures, [(LUCK, (bh.REASON_CONDITIONS,))])
         self.assertIn("удачи — не выполнены условия", self.notifier.texts[-1])
 
     async def test_conditions_not_met_tries_another_buffer(self):
@@ -489,6 +489,107 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.failures, [])
         self.assertEqual(api.applied[0][1], "B")
 
+    async def test_conditions_on_generic_do_not_block_human_buff(self):
+        api = FakeApi(self.clock)
+        api.fail_always[("H", LUCK)] = bh.WdConditionsNotMetError(
+            "CONDITIONS_NOT_MET", "удача уже действует"
+        )
+        api.fail_always[("H", ATTACK)] = bh.WdConditionsNotMetError(
+            "CONDITIONS_NOT_MET", "атака уже действует"
+        )
+        self.handler = make_handler([("H", "ч")], api, self.clock, self.notifier)
+        order = bh.BuffOrder(1, [HUMAN, LUCK, ATTACK], FakeMessage("/баф чуа"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [HUMAN])
+        self.assertEqual(
+            order.failures,
+            [
+                (LUCK, (bh.REASON_CONDITIONS,)),
+                (ATTACK, (bh.REASON_CONDITIONS,)),
+            ],
+        )
+        final = self.notifier.texts[-1]
+        self.assertIn("Благословения применены: человека", final)
+        self.assertIn("удачи, атаки — не выполнены условия", final)
+
+    async def test_generic_conditions_before_race_do_not_block_human_buff(self):
+        api = FakeApi(self.clock)
+        api.fail_always[("H", LUCK)] = bh.WdConditionsNotMetError(
+            "CONDITIONS_NOT_MET", "удача уже действует"
+        )
+        api.fail_always[("H", ATTACK)] = bh.WdConditionsNotMetError(
+            "CONDITIONS_NOT_MET", "атака уже действует"
+        )
+        self.handler = make_handler([("H", "ч")], api, self.clock, self.notifier)
+        order = bh.BuffOrder(1, [LUCK, ATTACK, HUMAN], FakeMessage("/баф уач"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [HUMAN])
+        self.assertEqual(
+            order.failures,
+            [
+                (LUCK, (bh.REASON_CONDITIONS,)),
+                (ATTACK, (bh.REASON_CONDITIONS,)),
+            ],
+        )
+        self.assertEqual(api.applied[0][1:], ("H", 1, HUMAN))
+
+    async def test_insufficient_voices_on_one_buffer_does_not_block_another(self):
+        api = FakeApi(self.clock)
+        api.voices["H_LOW"] = 0
+        api.voices["H_OK"] = 100
+        api.fail_always[("H_LOW", HUMAN)] = bh.WdInsufficientVoicesError(
+            "INSUFFICIENT_VOICES", "Недостаточно Голосов Древних"
+        )
+        self.handler = make_handler(
+            [("H_LOW", "ч"), ("H_OK", "ч")], api, self.clock, self.notifier
+        )
+        order = bh.BuffOrder(1, [HUMAN], FakeMessage("/баф ч"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [HUMAN])
+        self.assertEqual(order.failures, [])
+        self.assertEqual(
+            [call[1] for call in api.calls],
+            ["H_LOW", "H_OK"],
+        )
+
+    async def test_mixed_buffer_failures_are_all_reported(self):
+        api = FakeApi(self.clock)
+        api.voices["H_GOOD"] = 100
+        api.voices["H_EMPTY"] = 0
+        api.fail_always[("H_GOOD", HUMAN)] = bh.WdConditionsNotMetError(
+            "CONDITIONS_NOT_MET", "эффект уже действует"
+        )
+        api.fail_always[("H_EMPTY", HUMAN)] = bh.WdInsufficientVoicesError(
+            "INSUFFICIENT_VOICES", "Недостаточно Голосов Древних"
+        )
+        self.handler = make_handler(
+            [("H_GOOD", "ч"), ("H_EMPTY", "ч")], api, self.clock, self.notifier
+        )
+        order = bh.BuffOrder(1, [HUMAN], FakeMessage("/баф ч"))
+
+        with self.assertLogs(bh.logger, level="INFO") as captured:
+            await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [])
+        self.assertEqual(
+            order.failures,
+            [(HUMAN, (bh.REASON_CONDITIONS, bh.REASON_VOICES))],
+        )
+        final = self.notifier.texts[-1]
+        self.assertIn("не выполнены условия", final)
+        self.assertIn("у бафера недостаточно голосов", final)
+        # Хороший бафер с голосами не был причиной "нет голосов"; он вернул
+        # условия. Показываем обе причины, а не только последнюю.
+        self.assertIn("эффект уже действует", "\n".join(captured.output))
+        self.assertIn("Недостаточно Голосов Древних", "\n".join(captured.output))
+        self.assertIn("GetCharacterInfo.voices=0", "\n".join(captured.output))
+
     async def test_target_not_found_stops_remaining_effects(self):
         api = FakeApi(self.clock)
         api.fail_always[("G", LUCK)] = bh.WdTargetNotFoundError(
@@ -500,7 +601,7 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         await self.handler._process_order(order)
 
         self.assertEqual(order.applied, [])
-        self.assertEqual(order.failures, [(LUCK, bh.REASON_TARGET)])
+        self.assertEqual(order.failures, [(LUCK, (bh.REASON_TARGET,))])
         self.assertTrue(order.target_not_found)
         self.assertEqual(api.calls, [(0.0, "G", 1, LUCK)])
         self.assertIn("цель не найдена в игре", self.notifier.texts[-1])
@@ -527,6 +628,9 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bh.parse_buffer_filter("lэ"), (True, frozenset({"э"})))
         self.assertEqual(bh.parse_buffer_filter("Лэ"), (True, frozenset({"э"})))
         self.assertEqual(bh.parse_buffer_filter("эуаз"), (False, frozenset({"э"})))
+        # Регистр букв в секретах не должен терять бафера нужной расы.
+        self.assertEqual(bh.parse_buffer_filter("LЧ"), (True, frozenset({"ч"})))
+        self.assertEqual(bh.parse_buffer_filter("ЧО"), (False, frozenset({"ч", "о"})))
 
     async def test_invalid_letters_are_rejected(self):
         api = FakeApi(self.clock)
