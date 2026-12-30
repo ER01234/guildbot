@@ -83,6 +83,7 @@ ATTACK = bh.BUFF_LETTER_MAP["а"]
 DEFENSE = bh.BUFF_LETTER_MAP["з"]
 ELF = bh.BUFF_LETTER_MAP["э"]
 HUMAN = bh.BUFF_LETTER_MAP["ч"]
+WINTER = bh.BUFF_LETTER_MAP["я"]
 
 
 class FakeClock:
@@ -254,6 +255,45 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.failures, [(LUCK, (bh.REASON_NO_GENERIC,))])
         self.assertEqual(api.info_calls, ["L"])
         self.assertEqual(api.calls, [])
+
+    async def test_winter_ordinary_token_does_not_request_voices(self):
+        api = FakeApi(self.clock)
+        api.voices["G"] = 0
+        self.handler = make_handler([("G", "")], api, self.clock, self.notifier)
+        order = bh.BuffOrder(1, [WINTER], FakeMessage("/баф я"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [WINTER])
+        self.assertEqual(order.failures, [])
+        self.assertEqual(api.info_calls, [])
+        self.assertEqual(api.applied[0][1:], ("G", 1, WINTER))
+        self.assertIn("зимы", self.notifier.texts[-1])
+
+    async def test_winter_limited_token_requires_more_than_five_voices(self):
+        api = FakeApi(self.clock)
+        api.voices["L"] = 5
+        self.handler = make_handler([("L", "L")], api, self.clock, self.notifier)
+        order = bh.BuffOrder(1, [WINTER], FakeMessage("/баф я"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [])
+        self.assertEqual(order.failures, [(WINTER, (bh.REASON_NO_GENERIC,))])
+        self.assertEqual(api.info_calls, ["L"])
+        self.assertEqual(api.calls, [])
+
+    async def test_winter_limited_token_with_six_voices_applies(self):
+        api = FakeApi(self.clock)
+        api.voices["L"] = 6
+        self.handler = make_handler([("L", "L")], api, self.clock, self.notifier)
+        order = bh.BuffOrder(1, [WINTER], FakeMessage("/баф я"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [WINTER])
+        self.assertEqual(order.failures, [])
+        self.assertEqual(api.applied[0][1:], ("L", 1, WINTER))
 
     async def test_limited_token_with_six_voices_applies_generic(self):
         api = FakeApi(self.clock)
@@ -621,6 +661,10 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
             [(token, effect) for _, token, _, effect in api.applied],
             [("E", ELF), ("H", HUMAN), ("E", ELF)],
         )
+
+    def test_winter_mapping(self):
+        self.assertEqual(bh.BUFF_LETTER_MAP["я"], "BlessOfEvent")
+        self.assertIn("BlessOfEvent", bh.GENERIC_EFFECTS)
 
     def test_parse_buffer_filter(self):
         self.assertEqual(bh.parse_buffer_filter("Lэч"), (True, frozenset({"э", "ч"})))

@@ -29,6 +29,7 @@ BUFF_LETTER_MAP: dict[str, str] = {
     "у": "BlessOfLuck",
     "а": "BlessOfAttack",
     "з": "BlessOfDefense",
+    "я": "BlessOfEvent",
     "ч": "BlessOfHuman",
     "н": "BlessOfUndead",
     "э": "BlessOfElf",
@@ -43,6 +44,7 @@ BUFF_RUSSIAN_NAMES: dict[str, str] = {
     "BlessOfLuck": "благословение удачи",
     "BlessOfAttack": "благословение атаки",
     "BlessOfDefense": "благословение защиты",
+    "BlessOfEvent": "благословение зимы",
     "BlessOfHuman": "благословение человека",
     "BlessOfUndead": "благословение нежити",
     "BlessOfElf": "благословение эльфа",
@@ -57,6 +59,7 @@ BUFF_SHORT_NAMES: dict[str, str] = {
     "BlessOfLuck": "удачи",
     "BlessOfAttack": "атаки",
     "BlessOfDefense": "защиты",
+    "BlessOfEvent": "зимы",
     "BlessOfHuman": "человека",
     "BlessOfUndead": "нежити",
     "BlessOfElf": "эльфа",
@@ -83,11 +86,13 @@ RACE_EFFECT_TO_LETTER: dict[str, str] = {
 }
 RACE_LETTERS: frozenset[str] = frozenset(RACE_EFFECT_TO_LETTER.values())
 
-# Обычные благословения (не расовые): удача, атака, защита
+# Обычные благословения (не расовые): удача, атака, защита, ивентовая зима.
+# Для лимитированных токенов доступны только при голосах > VOICE_THRESHOLD.
 GENERIC_EFFECTS: frozenset[str] = frozenset({
     "BlessOfLuck",
     "BlessOfAttack",
     "BlessOfDefense",
+    "BlessOfEvent",
 })
 
 COOLDOWN_SECONDS = 60          # 1 минута между использованиями одного токена
