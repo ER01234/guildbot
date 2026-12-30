@@ -87,7 +87,8 @@ RACE_EFFECT_TO_LETTER: dict[str, str] = {
 RACE_LETTERS: frozenset[str] = frozenset(RACE_EFFECT_TO_LETTER.values())
 
 # Обычные благословения (не расовые): удача, атака, защита, ивентовая зима.
-# Для лимитированных токенов доступны только при голосах > VOICE_THRESHOLD.
+# Доступны всем токенам: если голоса проверить нельзя — обычный режим;
+# если можно и голосов >= 5 — обычные доступны; меньше — только расовые.
 GENERIC_EFFECTS: frozenset[str] = frozenset({
     "BlessOfLuck",
     "BlessOfAttack",
@@ -96,7 +97,7 @@ GENERIC_EFFECTS: frozenset[str] = frozenset({
 })
 
 COOLDOWN_SECONDS = 60          # 1 минута между использованиями одного токена
-VOICE_THRESHOLD = 5            # больше этого числа голосов — можно обычные (не расовые) бафы
+MIN_VOICES_FOR_GENERIC = 5     # меньше этого числа — только расовые бафы
 # ON_COOLDOWN от сервера может прийти и после локального кд: игровые таймеры
 # расходятся, а у благословений апостола кд может быть длиннее минуты. Столько
 # раз пробуем дождаться бафера, прежде чем сказать, что его кд не закончился.
@@ -117,9 +118,8 @@ REASON_UNSUPPORTED = "эффект не поддерживается"
 
 @dataclass
 class BufferToken:
-    """Токен бафера и ограничения из секрета."""
+    """Токен бафера и расы из его фильтра."""
     token: str
-    limited: bool               # L — перед обычными бафами проверяются голоса токена
     races: frozenset[str]       # буквы рас, бафы которых доступны токену всегда
     last_used: Optional[float] = None
 
@@ -148,25 +148,19 @@ class EffectOutcome:
         return self.reasons[0] if self.reasons else None
 
 
-def parse_buffer_filter(raw: str) -> Tuple[bool, frozenset[str]]:
+def parse_buffer_filter(raw: str) -> frozenset[str]:
     """Разобрать фильтр токена из секретов.
 
-    Формат: ``Lр``, где ``L`` (необязательный префикс) означает, что токен
-    лимитирован: его голоса проверяются перед обычными бафами. ``р`` — одна
-    или две буквы рас (ч, э, о, г, м, д, н): эти расовые бафы доступны токену
-    всегда. Регистр букв не важен. Старый формат с буквами бафов
-    поддерживается: из него тоже извлекаются только буквы рас.
+    Фильтр — одна или две буквы рас (ч, э, о, г, м, д, н): эти расовые бафы
+    доступны токену всегда, остальные расы — нет. Регистр букв не важен.
+    Старый префикс ``L`` больше не нужен и просто игнорируется: старые
+    секреты продолжат работать без изменений.
     """
     text = (raw or "").strip().lower()
-    limited = False
-    if text and text[0] in ("l", "л"):
-        limited = True
-        text = text[1:]
-
     races = frozenset(ch for ch in text if ch in RACE_LETTERS)
     if len(races) > 2:
         logger.warning("В фильтре токена указано больше двух рас: %s", races)
-    return limited, races
+    return races
 
 
 class BuffApplyResult(Enum):
@@ -202,8 +196,8 @@ class BuffsHandler(BaseCommandHandler):
         raw = TokenStorage.BuffersTokens() if tokens is None else tokens
         self._tokens: List[BufferToken] = []
         for token, raw_filter in raw:
-            limited, races = parse_buffer_filter(raw_filter)
-            self._tokens.append(BufferToken(token, limited, races))
+            races = parse_buffer_filter(raw_filter)
+            self._tokens.append(BufferToken(token, races))
 
         self._api = api or wd_client
         self._clock = clock
@@ -269,24 +263,16 @@ class BuffsHandler(BaseCommandHandler):
 
         return BuffApplyResult.SUCCESS
 
-    async def _get_voices(
-        self, token: BufferToken, mark_limited: bool = True
-    ) -> Optional[int]:
+    async def _get_voices(self, token: BufferToken) -> Optional[int]:
         """Получить текущее число голосов бафера через GetCharacterInfo."""
         try:
             data = await self._api.get_character_info(token.token)
         except WdForbiddenScopeError:
-            if mark_limited:
-                logger.warning(
-                    "Token %s has no character_info scope; using it as limited",
-                    token.token[:20],
-                )
-                token.limited = True
-            else:
-                logger.warning(
-                    "Token %s has no character_info scope; cannot check voices",
-                    token.token[:20],
-                )
+            logger.warning(
+                "Token %s has no character_info scope; voice check skipped, "
+                "token works as ordinary",
+                token.token[:20],
+            )
             return None
         except WdInvalidTokenError:
             logger.warning("Invalid WD token: %s", token.token[:20])
@@ -314,14 +300,25 @@ class BuffsHandler(BaseCommandHandler):
         return letter is not None and letter in token.races
 
     async def _can_apply_generic(self, token: BufferToken) -> bool:
-        """Доступен ли токену обычный баф (с учётом лимитированного режима)."""
-        if not token.limited:
-            return True
+        """Доступен ли токену обычный баф по текущему числу голосов.
+
+        Права character_info может не быть — тогда проверить голоса нельзя,
+        и токен работает как обычный. Если права есть:
+        - голосов >= MIN_VOICES_FOR_GENERIC — обычные бафы доступны;
+        - голосов меньше — токену доступны только расовые бафы.
+        """
         voices = await self._get_voices(token)
-        allowed = voices is not None and voices > VOICE_THRESHOLD
+        if voices is None:
+            logger.info(
+                "Бафер %s…: голоса проверить не удалось -> обычный режим",
+                token.token[:12],
+            )
+            return True
+
+        allowed = voices >= MIN_VOICES_FOR_GENERIC
         logger.info(
-            "Лимитированный бафер %s…: voices=%s, для обычного бафа нужно >%s -> %s",
-            token.token[:12], voices, VOICE_THRESHOLD,
+            "Бафер %s…: voices=%s, для обычного бафа нужно >=%s -> %s",
+            token.token[:12], voices, MIN_VOICES_FOR_GENERIC,
             "доступен" if allowed else "только расовые бафы",
         )
         return allowed
@@ -476,9 +473,8 @@ class BuffsHandler(BaseCommandHandler):
                 if result is BuffApplyResult.SUCCESS:
                     self._mark_token_used(token)
                     logger.info(
-                        "Баф %s применён игроку %s бафером %s… (limited=%s)",
+                        "Баф %s применён игроку %s бафером %s…",
                         effect_type, order.player_id, token.token[:12],
-                        token.limited,
                     )
                     return EffectOutcome(True)
 
@@ -511,14 +507,12 @@ class BuffsHandler(BaseCommandHandler):
                     remember(REASON_VOICES)
                     # Для разбора жалоб «голоса точно есть» фиксируем, что
                     # реально вернул GetCharacterInfo для этого же токена.
-                    # mark_limited=False, чтобы диагностика не меняла режим
-                    # обычного токена.
-                    voices = await self._get_voices(token, mark_limited=False)
+                    voices = await self._get_voices(token)
                     logger.warning(
                         "Бафер %s… после INSUFFICIENT_VOICES: effect=%s "
-                        "player=%s, GetCharacterInfo.voices=%s, limited=%s, races=%s",
+                        "player=%s, GetCharacterInfo.voices=%s, races=%s",
                         token.token[:12], effect_type, order.player_id,
-                        voices, token.limited, sorted(token.races),
+                        voices, sorted(token.races),
                     )
                     continue
 
