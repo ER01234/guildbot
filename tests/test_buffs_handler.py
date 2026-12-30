@@ -283,6 +283,43 @@ class BuffsHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.info_calls, ["L"])
         self.assertEqual(api.calls, [])
 
+    async def test_insufficient_ordinary_buffer_does_not_wait_before_limited(self):
+        api = FakeApi(self.clock)
+        api.voices["L"] = 9
+        api.fail_always[("U", WINTER)] = bh.WdInsufficientVoicesError(
+            "INSUFFICIENT_VOICES", "нужен Голос Древних"
+        )
+        self.handler = make_handler(
+            [("U", ""), ("L", "L")], api, self.clock, self.notifier
+        )
+        order = bh.BuffOrder(1, [WINTER], FakeMessage("/баф я"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [WINTER])
+        self.assertEqual([call[1] for call in api.calls], ["U", "L"])
+        self.assertEqual([call[0] for call in api.calls], [0.0, 0.0])
+
+    async def test_long_wait_before_limited_buffer_is_its_own_cooldown(self):
+        api = FakeApi(self.clock)
+        api.voices["L"] = 9
+        api.fail_always[("U", WINTER)] = bh.WdInsufficientVoicesError(
+            "INSUFFICIENT_VOICES", "нужен Голос Древних"
+        )
+        self.handler = make_handler(
+            [("U", ""), ("L", "L")], api, self.clock, self.notifier
+        )
+        for token in self.handler._tokens:
+            if token.token == "L":
+                token.last_used = 0.0
+        order = bh.BuffOrder(1, [WINTER], FakeMessage("/баф я"))
+
+        await self.handler._process_order(order)
+
+        self.assertEqual(order.applied, [WINTER])
+        self.assertEqual([call[1] for call in api.calls], ["U", "L"])
+        self.assertEqual([call[0] for call in api.calls], [0.0, 60.0])
+
     async def test_winter_limited_token_with_six_voices_applies(self):
         api = FakeApi(self.clock)
         api.voices["L"] = 6

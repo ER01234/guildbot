@@ -318,7 +318,13 @@ class BuffsHandler(BaseCommandHandler):
         if not token.limited:
             return True
         voices = await self._get_voices(token)
-        return voices is not None and voices > VOICE_THRESHOLD
+        allowed = voices is not None and voices > VOICE_THRESHOLD
+        logger.info(
+            "Лимитированный бафер %s…: voices=%s, для обычного бафа нужно >%s -> %s",
+            token.token[:12], voices, VOICE_THRESHOLD,
+            "доступен" if allowed else "только расовые бафы",
+        )
+        return allowed
 
     def _pending_race_letters(
         self, order: BuffOrder, future_effects: Sequence[str]
@@ -469,6 +475,11 @@ class BuffsHandler(BaseCommandHandler):
 
                 if result is BuffApplyResult.SUCCESS:
                     self._mark_token_used(token)
+                    logger.info(
+                        "Баф %s применён игроку %s бафером %s… (limited=%s)",
+                        effect_type, order.player_id, token.token[:12],
+                        token.limited,
+                    )
                     return EffectOutcome(True)
 
                 if result is BuffApplyResult.ON_COOLDOWN:
@@ -544,6 +555,27 @@ class BuffsHandler(BaseCommandHandler):
 
             wait = COOLDOWN_SECONDS - (now - earliest.last_used)
             if wait > 0:
+                reserve_note = ""
+                if effect_type in GENERIC_EFFECTS:
+                    pending_races = self._pending_race_letters(
+                        order, future_effects
+                    )
+                    protected = self._sole_race_tokens(pending_races)
+                    reserved = [
+                        t for t in candidates
+                        if t.token in protected and t.token not in unavailable
+                    ]
+                    if reserved:
+                        reserve_note = (
+                            f"; для расовых заказов {sorted(pending_races)} "
+                            f"резервируются баферы: "
+                            f"{', '.join(t.token[:12] + '…' for t in reserved)}"
+                        )
+                logger.info(
+                    "Ждём кд бафера %s… для %s игрока %s: %.0f с%s",
+                    earliest.token[:12], effect_type, order.player_id,
+                    wait, reserve_note,
+                )
                 await self._sleep(wait)
             else:
                 # Защита от очень маленькой разницы часов: не крутим цикл
